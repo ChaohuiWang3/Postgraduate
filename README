@@ -1,5 +1,8 @@
+Before start the program
+Downlaod CARLA_0.9.15.
+
 Start the simulator
-open CarlaUE4.exe.
+Open CarlaUE4.exe.
 
 Generate the driving dataset
 Run demo.py to spawn vehicles and collect the driving-message dataset.
