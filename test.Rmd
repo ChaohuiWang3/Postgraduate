@@ -1,0 +1,278 @@
+---
+title: "test"
+output: html_document
+---
+```{r}
+  library(tidyverse)
+  library(caret)
+  library(e1071)        # SVM
+  library(naivebayes)   # Naive Bayes (caret method = "naive_bayes")
+  library(randomForest) # RF
+  library(zoo)          # rollapply
+  library(pROC)
+  library(dplyr)
+  library(readr)
+  library(scales)
+  library(tibble)
+```
+
+```{r}
+set.seed(42)
+
+path_lab  <- "data_attacked_labeled.csv"     
+path_unlb <- "data_attacked_unlabeled.csv"   
+out_pred  <- "auto_labeled.csv"   
+```
+
+```{r}
+#Load the csv file
+lab  <- readr::read_csv(path_lab,  show_col_types = FALSE)
+unlb <- readr::read_csv(path_unlb, show_col_types = FALSE)
+```
+
+```{r}
+#Add features
+featurize <- function(d) {
+  d %>%
+    arrange(time) %>%
+    mutate(
+      speed_kmh = speed * 3.6,
+      d_speed   = c(NA, diff(speed_kmh)),
+      d_rpm     = c(NA, diff(engine_rpm)),
+      roll_sd_v = zoo::rollapply(speed_kmh, 5, sd, fill = NA, align = "right"),
+      roll_sd_r = zoo::rollapply(engine_rpm, 5, sd, fill = NA, align = "right"),
+      dup_count = ave(time, time, FUN = length) # how many dos signals at one time stamp
+    ) %>%
+    mutate(
+      d_speed   = replace_na(d_speed, 0),
+      d_rpm     = replace_na(d_rpm, 0),
+      roll_sd_v = replace_na(roll_sd_v, 0),
+      roll_sd_r = replace_na(roll_sd_r, 0)
+    )
+}
+
+labF  <- featurize(lab)  %>% mutate(label = factor(label, levels = c("normal","spoof","replay","dos")))
+unlbF <- featurize(unlb)
+
+labF
+unlbF
+```
+
+```{r}
+#Machine Learning
+set.seed(42)
+idx  <- createDataPartition(labF$label, p = 0.6, list = FALSE)  # 60/40
+tr  <- labF[idx,]
+va  <- labF[-idx,]
+
+tr_bal <- upSample(x = tr %>% select(-label),
+                   y = tr$label,
+                   yname = "label")
+
+#set k fold cross validation
+ctrl <- trainControl(method = "cv", number = 5, classProbs = TRUE)
+
+#The combination of all features
+feature_formula <- label ~ speed_kmh + d_speed + d_rpm + roll_sd_v + roll_sd_r + dup_count + throttle + brake + gear
+
+#Train four models
+set.seed(42)
+m_svm <- train(feature_formula, data = tr_bal,
+               method = "svmRadial",
+               preProcess = c("center","scale"),
+               trControl = ctrl)
+
+set.seed(42)
+m_nb  <- train(feature_formula, data = tr_bal,
+               method = "naive_bayes",
+               trControl = ctrl)
+
+set.seed(42)
+m_knn <- train(feature_formula, data = tr_bal,
+               method = "knn",
+               preProcess = c("center","scale"),
+               tuneLength = 15,
+               trControl = ctrl)
+
+set.seed(42)
+m_rf  <- train(feature_formula, data = tr_bal,
+               method = "rf",
+               tuneLength = 5,
+               trControl = ctrl)
+
+models <- list(svm = m_svm, nb = m_nb, knn = m_knn, rf = m_rf)
+
+tr
+va
+```
+
+```{r}
+attack_vs_normal_plot <- function(model, va, model_name,
+                                  attack_classes = c("spoof","replay","dos"),
+                                  cols = c("red","blue","green")) {
+  #Confusion Matrix
+  pred <- predict(model, va)
+  cm   <- confusionMatrix(pred, as.factor(va$label), mode = "prec_recall")
+  print(cm)
+
+  #Macro Average Balanced Accuracy 
+  byc <- cm$byClass
+  if (!is.matrix(byc)) byc <- rbind(byc) 
+  bal_per_class <- rowMeans(byc[, c("Sensitivity","Specificity")], na.rm = TRUE)
+  macro_bal_acc <- mean(bal_per_class, na.rm = TRUE)
+  print(macro_bal_acc)
+
+  #attack vs normal ROC
+  probs_mat <- predict(model, va, type = "prob")
+  probs_mat <- probs_mat[, levels(va$label), drop = FALSE]
+
+  #plot the graphs
+  plot(NULL, xlim = c(1,0), ylim = c(0,1),
+       xlab = "False Positive Rate", ylab = "True Positive Rate",
+       main = paste(model_name, "- ROC: attack vs normal"))
+
+  auc_vals <- c()
+
+  for (i in seq_along(attack_classes)) {
+    atk <- attack_classes[i]
+
+    mask      <- va$label %in% c("normal", atk)
+    va_bin    <- va[mask, ]
+    probs_atk <- probs_mat[mask, atk]
+
+    #normal is negative class, attack is positive class
+    yb <- factor(ifelse(va_bin$label == atk, atk, "normal"),
+                 levels = c("normal", atk))
+
+    r <- roc(response = yb, predictor = probs_atk,
+             levels = c("normal", atk), direction = "<", quiet = TRUE)
+
+    lines(r, col = cols[i], lwd = 2)
+    auc_vals[atk] <- as.numeric(auc(r))
+  }
+
+  legend("bottomright",
+         legend = sprintf("%s vs normal (AUC=%.3f)", attack_classes, auc_vals),
+         col = cols, lwd = 2, cex = 0.85)
+  
+  mean_auc <- mean(auc_vals, na.rm = TRUE)
+  print(mean_auc)
+  
+  #Macro Average AUC
+  invisible(list(
+    cm = cm,
+    auc = auc_vals,
+    mean_auc = mean_auc,
+    macro_bal_acc = macro_bal_acc
+  ))
+}
+
+#run the four models
+res_svm <- attack_vs_normal_plot(m_svm, va, "SVM (svmRadial)")
+res_nb  <- attack_vs_normal_plot(m_nb,  va, "Naive Bayes")
+res_knn <- attack_vs_normal_plot(m_knn, va, "KNN")
+res_rf  <- attack_vs_normal_plot(m_rf,  va, "Random Forest")
+
+#Compare the models with Macro Average AUC and Macro Average Balanced Accuracy 
+model_scores <- tibble(
+  ModelLabel      = c("SVM (svmRadial)", "Naive Bayes", "KNN", "Random Forest"),
+  Method          = c("svmRadial",       "naive_bayes", "knn", "rf"),
+  MeanAUC         = c(res_svm$mean_auc,  res_nb$mean_auc, res_knn$mean_auc, res_rf$mean_auc),
+  MacroBalAcc     = c(res_svm$macro_bal_acc, res_nb$macro_bal_acc, res_knn$macro_bal_acc, res_rf$macro_bal_acc),
+  OverallAccuracy = c(
+    as.numeric(res_svm$cm$overall["Accuracy"]),
+    as.numeric(res_nb$cm$overall["Accuracy"]),
+    as.numeric(res_knn$cm$overall["Accuracy"]),
+    as.numeric(res_rf$cm$overall["Accuracy"])
+  )
+) %>%
+  arrange(desc(MeanAUC), desc(MacroBalAcc)) 
+
+best_row  <- slice(model_scores, 1)
+best_name <- best_row$ModelLabel
+best_name
+```
+
+```{r}
+#Use labeled data to train the model
+set.seed(42)
+
+lab_bal <- upSample(x = labF %>% select(-label),
+                    y = labF$label,
+                    yname = "label")
+
+best_fit_full <- train(feature_formula,
+                       data = lab_bal,
+                       method = best_fit$method,
+                       preProcess = best_fit$preProcess,
+                       tuneGrid = best_fit$bestTune %||% NULL,
+                       trControl = ctrl)
+
+```
+
+```{r}
+#Use unlabeled data to test and label unlabeled data
+pred_labels <- predict(best_fit_full, newdata = unlbF)
+
+auto_pred <- unlbF %>%
+  transmute(time, engine_rpm, speed, throttle, brake, gear,
+            label = as.character(pred_labels))
+```
+
+```{r}
+#If number of duplicate parameter is extremely high, it is DoS attack message
+q_dup_hi <- quantile(unlbF$dup_count, 0.99, na.rm = TRUE)
+auto_pred <- auto_pred %>%
+  mutate(label = if_else(unlbF$dup_count >= q_dup_hi, "dos", label))
+
+#If change of speed and rpm is extremely small, it is replay message message
+q_sd_lo_v <- quantile(unlbF$roll_sd_v, 0.05, na.rm = TRUE)
+q_sd_lo_r <- quantile(unlbF$roll_sd_r, 0.05, na.rm = TRUE)
+auto_pred <- auto_pred %>%
+  mutate(label = if_else(unlbF$roll_sd_v <= q_sd_lo_v & unlbF$roll_sd_r <= q_sd_lo_r, "replay", label))
+```
+
+```{r}
+#Save the data into a csv file
+readr::write_csv(auto_pred, out_pred)
+#cat("\n✅ Predicted labels written to:", out_pred, "\n")
+```
+
+```{r}
+#The accuracy of the model for unlabeled data
+truth_col <- "label"
+pred_col  <- "label"
+
+n <- min(300, nrow(lab), nrow(auto_pred))
+
+lab_sub <- lab %>%
+  slice(1:n) %>%
+  mutate(row_id = row_number()) %>%
+  select(row_id, true_label = !!sym(truth_col))   # attacked_labeled as true value
+
+auto_sub <- auto_pred %>%
+  slice(1:n) %>%
+  mutate(row_id = row_number()) %>%
+  select(row_id, pred_label = !!sym(pred_col))    # auto_labeled as prediction value
+
+merged <- lab_sub %>% inner_join(auto_sub, by = "row_id")
+
+overall_acc <- mean(merged$true_label == merged$pred_label, na.rm = TRUE)
+cat(sprintf("\n Overall accuracy : %.2f%%\n", overall_acc * 100))
+
+cm_final <- table(True = merged$true_label, Pred = merged$pred_label, useNA = "ifany")
+cat("\n Confusion Matrix:\n"); print(cm_final)
+
+row_sums <- rowSums(cm_final)
+per_class_acc <- ifelse(row_sums > 0, diag(cm_final) / row_sums, NA_real_)
+per_class <- tibble(
+  true_label = names(per_class_acc),
+  n = row_sums,
+  correct = diag(cm_final),
+  acc = percent(per_class_acc, accuracy = 0.01)
+)
+print(per_class)
+```
+
+
+
